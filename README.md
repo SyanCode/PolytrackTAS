@@ -5,6 +5,7 @@ Script Tampermonkey pour [PolyTrack](https://www.crazygames.com/game/polytrack) 
 - **copie les inputs** d'une run : un replay du classement, un fantôme ou ta propre course ;
 - **affiche et modifie** ces inputs à la frame près (1 frame = 1 ms) ;
 - **rejoue** les inputs exactement, sur la course de ton choix ;
+- **améliore une run tout seul** avec un bot ;
 - **contrôle le temps** : ralenti, pause, avance image par image, pour construire un TAS.
 
 Testé : le replay du 1er du classement de *Summer 2* (SpeedySebas, 00:15.178), rejoué par le script, finit en **00:15.178** avec un écart de **+00:00.000**.
@@ -16,6 +17,18 @@ Testé : le replay du 1er du classement de *Summer 2* (SpeedySebas, 00:15.178), 
 3. Ouvre le jeu sur [crazygames.com/game/polytrack](https://www.crazygames.com/game/polytrack) ou [kodub.com/apps/polytrack](https://www.kodub.com/apps/polytrack). Le panneau **PolyTrack TAS** apparaît en haut à droite du jeu.
 
 > Dans Chrome, il faut peut-être activer le « mode développeur » dans `chrome://extensions` pour que Tampermonkey puisse lancer les scripts.
+
+## Le plus simple : le bot 🤖
+
+Le bot améliore une run tout seul, sans que tu aies à jouer frame par frame.
+
+1. Ouvre une piste.
+2. Donne-lui une run de départ : termine une course toi-même, ou ouvre le classement de la piste, clique sur un joueur puis **Watch**. La run apparaît dans **Runs capturées**.
+3. Reviens sur la piste et clique sur **🤖** à côté de la run.
+4. Laisse tourner. Le bot simule des milliers de petites variantes en arrière-plan (appuyer quelques ms plus tôt ou plus tard, ajouter ou retirer un petit coup de volant) et garde chaque version plus rapide. Le panneau affiche le temps de départ, le meilleur temps et le nombre d'essais.
+5. Clique **■ Stop**, puis **▶ Jouer le TAS** et appuie sur une touche pour voir la meilleure run.
+
+Il faut rester sur la page pendant que le bot tourne. Plus tu le laisses tourner, plus il trouve : quelques millisecondes à la minute au début, puis de moins en moins.
 
 ## Utilisation
 

@@ -481,7 +481,28 @@
     if (car.rec.last < 0) return;
     const finished = car.finish != null;
     const code = await encodeToggles(car.rec.tg);
-    addCapture(finished ? 'run' : 'essai', code, finished ? car.finish : car.rec.last, { tas: car.tainted });
+    addCapture(finished ? 'run' : 'essai', code, finished ? car.finish : car.rec.last, { tas: car.tainted, trackKey: car.trackKey });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pistes : on garde de quoi simuler une course hors du jeu (pour le bot)
+  // ---------------------------------------------------------------------------
+  const tracks = new Map(); // clé -> { init, mountainVertices, mountainOffset, trackData }
+  function hashStr(str) {
+    let h1 = 0x811c9dc5, h2 = 0x1234567;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619);
+      h2 = Math.imul(h2 ^ c, 2246822519);
+    }
+    return (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
+  }
+  function rememberTrack(sim, m) {
+    if (!sim.initMsg || typeof m.trackData !== 'string') return null;
+    const key = hashStr(m.trackData);
+    tracks.set(key, { init: sim.initMsg, mountainVertices: m.mountainVertices, mountainOffset: m.mountainOffset, trackData: m.trackData });
+    TAS.lastTrackKey = key;
+    return key;
   }
 
   // ---------------------------------------------------------------------------
@@ -533,6 +554,7 @@
           switch (m.messageType) {
             case 0: // Init
               sim.realtime = !!m.isRealtime;
+              sim.initMsg = m;
               if (sim.realtime) {
                 TAS.rt = sim;
                 TAS.timeCtl = timeCtl;
@@ -540,13 +562,14 @@
                 if (TAS.armedEvents && timeCtl) setTimeout(sendArm, 0);
               }
               break;
-            case 3: // CreateCar
+            case 3: { // CreateCar
+              const trackKey = rememberTrack(sim, m);
               if (m.carRecording != null) {
-                if (sim.realtime === false) sim.pendingReplay.set(m.carId, m.carRecording);
-                else addCapture('fantôme', m.carRecording, null);
+                if (sim.realtime === false) sim.pendingReplay.set(m.carId, { code: m.carRecording, trackKey });
+                else addCapture('fantôme', m.carRecording, null, { trackKey });
               } else if (sim.realtime) {
                 const car = {
-                  id: m.carId, rec: newRecorder(), prev: { frames: 0, finish: null }, frames: 0, finish: null,
+                  id: m.carId, trackKey, rec: newRecorder(), prev: { frames: 0, finish: null }, frames: 0, finish: null,
                   tainted: TAS.armed || TAS.paused || TAS.speed !== 1, injected: false,
                 };
                 if (!timeCtl && TAS.armedCode) {
@@ -559,12 +582,13 @@
                 TAS.frames = 0;
               }
               break;
+            }
             case 5: { // StartCar
-              const code = sim.pendingReplay.get(m.carId);
-              if (code) {
+              const rep = sim.pendingReplay.get(m.carId);
+              if (rep) {
                 sim.pendingReplay.delete(m.carId);
-                sim.replayCars.set(m.carId, code);
-                addCapture('replay', code, null);
+                sim.replayCars.set(m.carId, rep.code);
+                addCapture('replay', rep.code, null, { trackKey: rep.trackKey });
               }
               break;
             }
@@ -601,6 +625,7 @@
       const url = args[0];
       if (!/simulation_worker/i.test(String(url))) return Reflect.construct(T, args, newTarget);
       const abs = new URL(String(url), document.baseURI).href;
+      TAS.simUrl = abs;
       if (!TAS.noTimeCtl) {
         try {
           const src = `(${workerPreamble.toString()})(${JSON.stringify(abs)});\nimportScripts(${JSON.stringify(abs)});\n`;
@@ -717,6 +742,174 @@
     }
     if (d.event === 'ended' && d.reason === 'done') toast('Fin des inputs du TAS : à toi de jouer.');
     scheduleRender();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bot : améliore une run tout seul (recherche aléatoire autour de la meilleure run)
+  // ---------------------------------------------------------------------------
+  const BOT = { running: false, sims: [], best: null, start: null, bestTg: null, tries: 0, t0: 0, nextId: 1, msg: '', trackKey: null };
+
+  /** Une simulation hors écran, aussi rapide que possible, avec le moteur du jeu. */
+  function makeEvalSim(track) {
+    const w = new NativeWorker(TAS.simUrl);
+    const pending = new Map();
+    const finish = (id, fin) => {
+      const p = pending.get(id);
+      if (!p) return;
+      pending.delete(id);
+      w.postMessage({ messageType: 4, carId: id });
+      p.resolve(fin);
+    };
+    w.addEventListener('message', (ev) => {
+      const d = ev.data;
+      if (!d || d.messageType !== 10 || !d.carStateBuffers) return;
+      for (const b of d.carStateBuffers) {
+        const u = new Uint8Array(b);
+        const id = u[0] | (u[1] << 8) | (u[2] << 16) | (u[3] << 24);
+        const p = pending.get(id);
+        if (!p) continue;
+        if (u[11] & 2) finish(id, u[12] | (u[13] << 8) | (u[14] << 16));
+        else if ((u[4] | (u[5] << 8) | (u[6] << 16)) >= p.limit) finish(id, null);
+      }
+    });
+    w.addEventListener('error', (e) => {
+      console.error('[PolyTrack TAS] bot :', e.message);
+      for (const p of pending.values()) p.resolve(null);
+      pending.clear();
+    });
+    w.postMessage(Object.assign({}, track.init, { isRealtime: false }));
+    return {
+      /** -> temps d'arrivée en frames, ou null si pas arrivé avant `limit` */
+      run(code, limit) {
+        return new Promise((resolve) => {
+          const id = BOT.nextId++;
+          pending.set(id, { resolve, limit });
+          w.postMessage({
+            messageType: 3, carId: id, carRecording: code, trackData: track.trackData,
+            mountainVertices: track.mountainVertices, mountainOffset: track.mountainOffset,
+          });
+          w.postMessage({ messageType: 5, carId: id, targetSimulationTimeFrames: limit });
+        });
+      },
+      close() { w.terminate(); for (const p of pending.values()) p.resolve(null); pending.clear(); },
+    };
+  }
+
+  const rnd = (n) => Math.floor(Math.random() * n);
+  /** petit décalage, surtout 1 à 5 ms, parfois jusqu'à ~60 ms */
+  const smallDelta = () => (Math.random() < 0.5 ? -1 : 1) * Math.max(1, Math.round(Math.pow(Math.random(), 3) * 60));
+
+  function mutate(tg, horizon) {
+    const c = tg.map((a) => a.slice());
+    const n = 1 + (Math.random() < 0.25 ? rnd(3) : 0);
+    for (let m = 0; m < n; m++) {
+      const r = Math.random();
+      const k = rnd(4); // on ne touche pas au reset
+      const a = c[k];
+      if (r < 0.7 && a.length) { // décaler un appui ou un relâchement
+        const i = rnd(a.length);
+        const v = a[i] + smallDelta();
+        if (v >= 0 && (i === 0 || v > a[i - 1]) && (i === a.length - 1 || v < a[i + 1])) a[i] = v;
+      } else if (r < 0.85 && a.length >= 2) { // retirer un appui court (deux bascules voisines)
+        const i = rnd(a.length - 1);
+        if (a[i + 1] - a[i] <= 80) a.splice(i, 2);
+      } else { // ajouter un appui (ou un relâchement) court
+        const f = rnd(Math.max(1, horizon));
+        const len = 1 + rnd(40);
+        let j = 0;
+        while (j < a.length && a[j] <= f) j++;
+        if (j === a.length || a[j] > f + len) a.splice(j, 0, f, f + len);
+      }
+    }
+    return c;
+  }
+
+  async function botLoop(sim) {
+    while (BOT.running) {
+      const cand = mutate(BOT.bestTg, BOT.best);
+      let code;
+      try { code = await encodeToggles(cand); } catch (e) { continue; }
+      const fin = await sim.run(code, BOT.best + 1);
+      if (!BOT.running) return;
+      BOT.tries++;
+      if (fin == null) continue;
+      if (fin < BOT.best) {
+        BOT.best = fin;
+        BOT.bestTg = cand;
+        BOT.bestCode = code;
+        setEditor(eventsToText(togglesToEvents(cand)));
+      } else if (fin === BOT.best && Math.random() < 0.3) {
+        BOT.bestTg = cand; // même temps : on se déplace quand même, pour sortir des impasses
+        BOT.bestCode = code;
+      }
+      renderBot();
+    }
+  }
+
+  async function startBot(trackKey) {
+    if (BOT.running) return;
+    let tg;
+    try { tg = eventsToToggles(textToEvents(TAS.editor)); } catch (e) { toast('Erreur dans l\'éditeur : ' + e.message); return; }
+    if (!tg.some((a) => a.length)) { toast('L\'éditeur est vide : choisis d\'abord une run (bouton 🤖 d\'une run capturée).'); return; }
+    const key = trackKey && tracks.has(trackKey) ? trackKey : TAS.lastTrackKey;
+    const track = key && tracks.get(key);
+    if (!track || !TAS.simUrl) { toast('Ouvre d\'abord la piste de cette run dans le jeu.'); return; }
+    BOT.running = true;
+    BOT.tries = 0;
+    BOT.msg = 'Vérification de la run de départ…';
+    renderBot();
+    const first = makeEvalSim(track);
+    const code = await encodeToggles(tg);
+    const maxT = Math.max(0, ...tg.flat());
+    const fin = await first.run(code, Math.min(MAX_FRAMES, maxT + 120000));
+    if (!BOT.running) { first.close(); return; }
+    if (fin == null) {
+      first.close();
+      BOT.running = false;
+      BOT.msg = 'Cette run n\'arrive pas au bout sur cette piste. Ouvre la bonne piste, ou choisis une run terminée.';
+      renderBot();
+      return;
+    }
+    BOT.start = BOT.best = fin;
+    BOT.bestTg = tg;
+    BOT.bestCode = code;
+    BOT.trackKey = key;
+    BOT.t0 = Date.now();
+    BOT.msg = '';
+    const n = Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 4) - 2));
+    BOT.sims = [first];
+    for (let i = 1; i < n; i++) BOT.sims.push(makeEvalSim(track));
+    for (const sim of BOT.sims) botLoop(sim);
+    renderBot();
+  }
+
+  function stopBot() {
+    if (!BOT.running) return;
+    BOT.running = false;
+    for (const sim of BOT.sims) sim.close();
+    BOT.sims = [];
+    if (BOT.bestCode && BOT.best < BOT.start) {
+      setEditor(eventsToText(togglesToEvents(BOT.bestTg)));
+      addCapture('bot', BOT.bestCode, BOT.best, { trackKey: BOT.trackKey });
+      toast(`Bot arrêté : ${fmtTime(BOT.best)} (gain ${BOT.start - BOT.best} ms). Clique ▶ Jouer le TAS pour la voir.`);
+    } else {
+      toast('Bot arrêté, pas encore d\'amélioration.');
+    }
+    renderBot();
+  }
+
+  function renderBot() {
+    const ui = TAS.ui;
+    if (!ui) return;
+    ui.botStart.style.display = BOT.running ? 'none' : '';
+    ui.botStop.style.display = BOT.running ? '' : 'none';
+    if (BOT.msg) { ui.botSt.textContent = BOT.msg; return; }
+    if (BOT.best == null) { ui.botSt.textContent = 'Le bot ne tourne pas.'; return; }
+    const secs = Math.max(1, (Date.now() - BOT.t0) / 1000);
+    ui.botSt.textContent =
+      `Départ   ${fmtTime(BOT.start)}\n` +
+      `Meilleur ${fmtTime(BOT.best)}  (-${BOT.start - BOT.best} ms)\n` +
+      `Essais   ${BOT.tries}  (${(BOT.tries / secs).toFixed(1)}/s)` + (BOT.running ? '' : '  - arrêté');
   }
 
   // ---------------------------------------------------------------------------
@@ -842,6 +1035,7 @@
       ui.caps.append(el('div', { class: 'cap', title: new Date(c.at).toLocaleString() },
         el('span', { class: 't' }, el('span', { class: 'k' }, c.kind), label),
         el('button', { on: { click: () => loadCode(c.code) }, title: 'Mettre dans l\'éditeur' }, 'Éditer'),
+        el('button', { on: { click: async () => { if (BOT.running) { toast('Le bot tourne déjà.'); return; } if (await loadCode(c.code)) startBot(c.trackKey); } }, title: 'Le bot améliore cette run tout seul' }, '🤖'),
         el('button', { on: { click: () => copy(c.code, 'Code') }, title: 'Copier le code du replay' }, 'Code'),
         el('button', { class: 'danger', on: { click: () => { TAS.captures.splice(i, 1); saveStore(); renderCaptures(); } } }, '×'),
       ));
@@ -867,8 +1061,10 @@
       const tg = await decodeCode(code);
       setEditor(eventsToText(togglesToEvents(tg)));
       toast('Inputs chargés dans l\'éditeur.');
+      return true;
     } catch (e) {
       toast('Code invalide : ' + e.message);
+      return false;
     }
   }
 
@@ -913,6 +1109,9 @@
     const out = el('textarea', { readOnly: true, style: 'display:none;height:60px;margin-top:4px' });
     const disarmBtn = el('button', { class: 'danger', on: { click: disarm } }, '■ Désarmer');
     const caps = el('div', { class: 'caps' });
+    const botSt = el('div', { class: 'st', style: 'white-space:pre;margin:4px 0' });
+    const botStart = el('button', { class: 'go', on: { click: () => startBot(null) } }, '🤖 Améliorer la run de l\'éditeur');
+    const botStop = el('button', { class: 'danger', style: 'display:none', on: { click: stopBot } }, '■ Stop');
     const blockCb = el('input', { type: 'checkbox', checked: TAS.blockAll, on: { change: (e) => { TAS.blockAll = e.target.checked; saveStore(); } } });
     const noTcCb = el('input', { type: 'checkbox', checked: TAS.noTimeCtl, on: { change: (e) => { TAS.noTimeCtl = e.target.checked; saveStore(); toast('Pris en compte au prochain rechargement de la page.'); } } });
 
@@ -930,6 +1129,10 @@
             el('button', { on: { click: () => step(1000) } }, '+1000')),
           el('div', { class: 'hint' }, 'F8 pause · F9 +1 frame (Maj +10, Ctrl +100) · F7 vitesse · F4 panneau')),
         el('div', { class: 'sec' }, el('h4', {}, 'Runs capturées'), caps),
+        el('div', { class: 'sec' }, el('h4', {}, '🤖 Bot (TAS automatique)'),
+          el('div', { class: 'hint' }, 'Clique 🤖 sur une run ci-dessus : le bot essaie des milliers de petites variantes et garde les plus rapides. Laisse tourner, puis Stop et ▶ Jouer le TAS.'),
+          botSt,
+          el('div', { class: 'row' }, botStart, botStop)),
         el('div', { class: 'sec' }, el('h4', {}, 'Éditeur d\'inputs'), ta,
           el('div', { class: 'row' },
             el('button', { on: { click: () => copy(TAS.editor, 'Texte') } }, 'Copier texte'),
@@ -998,11 +1201,13 @@
       addEventListener('pointerup', up);
     });
 
-    TAS.ui = { host, panel, st, speedBtns, pause, ta, caps, slotSel, out, toast: toastEl, disarm: disarmBtn };
+    TAS.ui = { host, panel, st, speedBtns, pause, ta, caps, slotSel, out, toast: toastEl, disarm: disarmBtn, botSt, botStart, botStop };
     document.documentElement.append(host);
     renderStatus();
     renderCaptures();
     renderSlots();
+    renderBot();
+    setInterval(() => { if (BOT.running) renderBot(); }, 1000);
   }
 
   function togglePanel() {
@@ -1043,5 +1248,5 @@
   else buildUI();
 
   // Accès console pour les curieux.
-  W.polytrackTAS = { decodeCode, encodeToggles, togglesToEvents, eventsToToggles, textToEvents, eventsToText, state: TAS };
+  W.polytrackTAS = { bot: BOT, startBot, stopBot, decodeCode, encodeToggles, togglesToEvents, eventsToToggles, textToEvents, eventsToText, state: TAS };
 })();
