@@ -113,13 +113,17 @@
     function attach(carId) {
       S.drive = { carId, ev: S.armed.ev, stopAt: S.armed.stopAt, idx: 0, acc: 0, sentInitial: false };
       setClock(true, S.userSpeed); // l'horloge n'avance plus que quand on le décide
-      const car = S.cars.get(carId);
-      if (car && !car.started) { // on démarre la voiture nous-mêmes : plus besoin d'appuyer sur une touche
-        for (const e of S.armed.ev) { if (e.f !== 0) break; control(carId, e.s); }
+      // On démarre la voiture nous-mêmes (plus besoin d'appuyer sur une touche), mais après que
+      // le jeu a fini de traiter le message en cours : la voiture peut ne pas encore exister.
+      const ev0 = S.armed.ev;
+      setTimeout(() => {
+        const car = S.cars.get(carId);
+        if (!car || car.started || !S.drive || S.drive.carId !== carId) return;
+        for (const e of ev0) { if (e.f !== 0) break; control(carId, e.s); }
         self.dispatchEvent(new MessageEvent('message', {
           data: { messageType: 5, carId, targetSimulationTimeFrames: null, __tasSynthetic: true },
         }));
-      }
+      }, 0);
       status({ event: 'attached' });
     }
     function endDrive(reason) {
