@@ -75,6 +75,7 @@
       origPost(Object.assign({
         __tas: 'status',
         frames: car ? car.frames : 0,
+        started: !!(car && car.started),
         paused: S.userPaused, speed: S.userSpeed,
         driving: !!S.drive, armed: !!S.armed,
         idx: S.drive ? S.drive.idx : 0, n: S.drive ? S.drive.ev.length : 0,
@@ -248,7 +249,7 @@
     frames: 0, driving: false, armed: false, armInfo: '',
     armedCode: null,      // mode secours (sans contrôle du temps) : replay injecté
     lastTaint: false,
-    captures: [], slots: {}, editor: '', blockAll: false, noTimeCtl: false, panelHidden: false,
+    captures: [], slots: {}, editor: '', blockAll: false, noTimeCtl: false, panelHidden: false, trackNames: {}, tab: 'bot', botPick: null,
     ui: null,
   };
 
@@ -261,13 +262,14 @@
       TAS.blockAll = !!s.blockAll;
       TAS.noTimeCtl = !!s.noTimeCtl;
       TAS.panelHidden = !!s.panelHidden;
+      TAS.trackNames = s.trackNames && typeof s.trackNames === 'object' ? s.trackNames : {};
     } catch (e) { /* ignore */ }
   }
   function saveStore() {
     try {
       localStorage.setItem(LS_KEY, JSON.stringify({
         captures: TAS.captures, slots: TAS.slots, editor: TAS.editor,
-        blockAll: TAS.blockAll, noTimeCtl: TAS.noTimeCtl, panelHidden: TAS.panelHidden,
+        blockAll: TAS.blockAll, noTimeCtl: TAS.noTimeCtl, panelHidden: TAS.panelHidden, trackNames: TAS.trackNames,
       }));
     } catch (e) { /* ignore */ }
   }
@@ -453,7 +455,7 @@
       c.at = Date.now();
       TAS.captures.unshift(c);
       saveStore();
-      renderCaptures();
+      scheduleRender();
       return;
     }
     if (frames == null) {
@@ -464,14 +466,14 @@
     TAS.captures.unshift(Object.assign({ kind, code, frames, at: Date.now() }, extra || {}));
     TAS.captures = TAS.captures.slice(0, 40);
     saveStore();
-    renderCaptures();
+    scheduleRender();
   }
 
   const finishByCode = new Map(); // l'arrivée peut être connue avant la fin du décodage
   function setCaptureFrames(code, frames) {
     finishByCode.set(code, frames);
     const c = TAS.captures.find((x) => x.code === code);
-    if (c && c.frames !== frames) { c.frames = frames; c.finished = true; saveStore(); renderCaptures(); }
+    if (c && c.frames !== frames) { c.frames = frames; c.finished = true; saveStore(); scheduleRender(); }
   }
 
   async function finalizePlayerCar(car) {
@@ -579,6 +581,7 @@
                 }
                 sim.cars.set(m.carId, car);
                 sim.playerCar = m.carId;
+                noteTrackName(trackKey);
                 TAS.frames = 0;
               }
               break;
@@ -589,6 +592,7 @@
                 sim.pendingReplay.delete(m.carId);
                 sim.replayCars.set(m.carId, rep.code);
                 addCapture('replay', rep.code, null, { trackKey: rep.trackKey });
+                notePlayer(rep.code);
               }
               break;
             }
@@ -705,7 +709,7 @@
   async function arm(stopAt) {
     let ev;
     try { ev = textToEvents(TAS.editor); } catch (e) { toast('Erreur : ' + e.message); return; }
-    if (!ev.length) { toast('L\'éditeur est vide.'); return; }
+    if (!ev.length) { toast('Il n\'y a aucun input à jouer.'); return; }
     TAS.armed = true;
     TAS.armedEvents = ev;
     TAS.armedStopAt = stopAt;
@@ -718,9 +722,6 @@
     }
     taintLive();
     TAS.armInfo = stopAt != null ? `jusqu'à la frame ${stopAt}, puis à toi` : 'run complète';
-    toast(TAS.armedCode
-      ? 'TAS armé (mode secours) : roule un peu, fais restart, puis appuie sur une touche.'
-      : 'TAS armé : appuie sur une touche pour démarrer (ou fais restart si tu as déjà roulé).');
     renderStatus();
   }
   function disarm() {
@@ -734,13 +735,15 @@
   function onStatus(sim, d) {
     if (sim !== TAS.rt) return;
     TAS.driving = d.driving;
+    TAS.carStarted = d.started;
     TAS.driveIdx = d.idx;
     TAS.driveN = d.n;
     if (d.event === 'ended' && d.reason === 'stop') {
       TAS.paused = true;
-      toast(`Frame ${d.frames} atteinte : à toi de jouer (pause active, F9 = frame suivante).`);
+      toast(`Frame ${d.frames} atteinte : à toi ! Tiens tes touches puis F8 pour reprendre (ou F9 frame par frame).`);
     }
-    if (d.event === 'ended' && d.reason === 'done') toast('Fin des inputs du TAS : à toi de jouer.');
+    if (d.event === 'ended' && d.reason === 'done') toast('Fin des inputs du TAS.');
+    if (d.event === 'ended' && d.reason === 'finished') toast('Arrivée !');
     scheduleRender();
   }
 
@@ -846,14 +849,28 @@
     }
   }
 
+  /** depuis le texte de l'éditeur */
   async function startBot(trackKey) {
-    if (BOT.running) return;
     let tg;
     try { tg = eventsToToggles(textToEvents(TAS.editor)); } catch (e) { toast('Erreur dans l\'éditeur : ' + e.message); return; }
-    if (!tg.some((a) => a.length)) { toast('L\'éditeur est vide : choisis d\'abord une run (bouton 🤖 d\'une run capturée).'); return; }
+    return startBotTg(tg, trackKey);
+  }
+  /** depuis le code d'une run */
+  async function startBotCode(code, trackKey) {
+    let tg;
+    try { tg = await decodeCode(code); } catch (e) { toast('Code de run invalide.'); return; }
+    return startBotTg(tg, trackKey);
+  }
+  async function startBotTg(tg, trackKey) {
+    if (BOT.running) { toast('Le bot tourne déjà.'); return; }
+    if (!tg.some((a) => a.length)) { toast('Cette run est vide.'); return; }
     const key = trackKey && tracks.has(trackKey) ? trackKey : TAS.lastTrackKey;
     const track = key && tracks.get(key);
-    if (!track || !TAS.simUrl) { toast('Ouvre d\'abord la piste de cette run dans le jeu.'); return; }
+    if (!track || !TAS.simUrl) {
+      toast(trackKey ? `Ouvre d'abord la piste « ${trackLabel(trackKey)} » dans le jeu.` : 'Lance d\'abord une piste dans le jeu.');
+      return;
+    }
+    BOT.start = BOT.best = null;
     BOT.running = true;
     BOT.tries = 0;
     BOT.msg = 'Vérification de la run de départ…';
@@ -866,7 +883,7 @@
     if (fin == null) {
       first.close();
       BOT.running = false;
-      BOT.msg = 'Cette run n\'arrive pas au bout sur cette piste. Ouvre la bonne piste, ou choisis une run terminée.';
+      BOT.msg = `Cette run n'arrive pas au bout sur « ${trackLabel(key)} ». Elle vient sûrement d'une autre piste : ouvre la bonne piste dans le jeu.`;
       renderBot();
       return;
     }
@@ -891,25 +908,11 @@
     if (BOT.bestCode && BOT.best < BOT.start) {
       setEditor(eventsToText(togglesToEvents(BOT.bestTg)));
       addCapture('bot', BOT.bestCode, BOT.best, { trackKey: BOT.trackKey });
-      toast(`Bot arrêté : ${fmtTime(BOT.best)} (gain ${BOT.start - BOT.best} ms). Clique ▶ Jouer le TAS pour la voir.`);
+      toast(`Bot arrêté : ${fmtTime(BOT.best)} (−${BOT.start - BOT.best} ms). Clique ▶ Regarder pour la voir.`);
     } else {
       toast('Bot arrêté, pas encore d\'amélioration.');
     }
-    renderBot();
-  }
-
-  function renderBot() {
-    const ui = TAS.ui;
-    if (!ui) return;
-    ui.botStart.style.display = BOT.running ? 'none' : '';
-    ui.botStop.style.display = BOT.running ? '' : 'none';
-    if (BOT.msg) { ui.botSt.textContent = BOT.msg; return; }
-    if (BOT.best == null) { ui.botSt.textContent = 'Le bot ne tourne pas.'; return; }
-    const secs = Math.max(1, (Date.now() - BOT.t0) / 1000);
-    ui.botSt.textContent =
-      `Départ   ${fmtTime(BOT.start)}\n` +
-      `Meilleur ${fmtTime(BOT.best)}  (-${BOT.start - BOT.best} ms)\n` +
-      `Essais   ${BOT.tries}  (${(BOT.tries / secs).toFixed(1)}/s)` + (BOT.running ? '' : '  - arrêté');
+    renderAll();
   }
 
   // ---------------------------------------------------------------------------
@@ -918,7 +921,7 @@
   async function copy(text, what) {
     try {
       await navigator.clipboard.writeText(text);
-      toast(`${what} copié.`);
+      toast(`${what} copié dans le presse-papiers.`);
       return;
     } catch (e) { /* iframe sans permission : on tente l'ancienne méthode */ }
     const ta = document.createElement('textarea');
@@ -929,13 +932,73 @@
     let ok = false;
     try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
     ta.remove();
-    if (ok) toast(`${what} copié.`);
+    if (ok) toast(`${what} copié dans le presse-papiers.`);
     else {
+      showTab('adv');
       TAS.ui.out.value = text;
       TAS.ui.out.style.display = 'block';
       TAS.ui.out.select();
-      toast('Copie bloquée par le navigateur : sélectionne le texte affiché et fais Ctrl+C.');
+      toast('Le navigateur bloque la copie : sélectionne le texte affiché et fais Ctrl+C.');
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Noms affichés (piste, joueur) lus dans l'interface du jeu
+  // ---------------------------------------------------------------------------
+  function readTrackName() {
+    const e = document.querySelector('#ui .track-name');
+    return e && e.textContent.trim() || null;
+  }
+  function readReplayPlayer() {
+    for (const h of document.querySelectorAll('#ui h2')) {
+      const m = /^"(.+)"$/.exec(h.textContent.trim());
+      if (m) return m[1];
+    }
+    return null;
+  }
+  /** essaie plusieurs fois, l'interface du jeu peut arriver après le message au worker */
+  function readLater(fn, cb) {
+    let n = 0;
+    const tick = () => {
+      const v = fn();
+      if (v) cb(v);
+      else if (++n < 12) setTimeout(tick, 250);
+    };
+    setTimeout(tick, 150);
+  }
+  function noteTrackName(key) {
+    if (!key) return;
+    readLater(readTrackName, (name) => {
+      if (TAS.trackNames[key] !== name) { TAS.trackNames[key] = name; saveStore(); scheduleRender(); }
+    });
+  }
+  function notePlayer(code) {
+    readLater(readReplayPlayer, (who) => {
+      const c = TAS.captures.find((x) => x.code === code);
+      if (c && !c.who) { c.who = who; saveStore(); scheduleRender(); }
+    });
+  }
+  const trackLabel = (key) => (key && TAS.trackNames[key]) || (key ? 'piste sans nom' : 'piste inconnue');
+
+  function kindLabel(c) {
+    switch (c.kind) {
+      case 'replay': return c.who ? `Replay de ${c.who}` : 'Replay du classement';
+      case 'run': return c.tas ? 'Ta course (avec TAS)' : 'Ta course';
+      case 'essai': return 'Course non terminée';
+      case 'fantôme': return 'Fantôme';
+      case 'bot': return 'Amélioré par le bot';
+      case 'import': return 'Run importée';
+      default: return c.kind;
+    }
+  }
+  const isFinished = (c) => c.kind === 'run' || c.kind === 'bot' || c.kind === 'import' || (c.kind === 'replay' && c.finished !== false);
+
+  // ---------------------------------------------------------------------------
+  // Actions de haut niveau
+  // ---------------------------------------------------------------------------
+  async function playCode(code) {
+    if (!(await loadCode(code, true))) return;
+    await arm(null);
   }
 
   // ---------------------------------------------------------------------------
@@ -943,48 +1006,128 @@
   // ---------------------------------------------------------------------------
   const CSS = `
     :host { all: initial; }
-    .p { position: fixed; top: 60px; right: 10px; width: 330px; max-height: calc(100vh - 80px); overflow: auto;
-         background: rgba(22,26,46,.94); color: #e6e8f5; font: 12px/1.4 system-ui, sans-serif; border-radius: 8px;
-         box-shadow: 0 4px 18px rgba(0,0,0,.5); z-index: 2147483647; user-select: none; }
-    .p.min .body { display: none; }
-    .hd { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: #2c3366; border-radius: 8px 8px 0 0;
-          cursor: move; font-weight: 700; }
-    .hd span { flex: 1; }
-    .body { padding: 8px; }
-    .sec { margin-bottom: 10px; }
-    .sec h4 { margin: 0 0 4px; font-size: 11px; text-transform: uppercase; color: #9aa3d9; letter-spacing: .05em; }
-    button { background: #3b4486; color: #fff; border: 0; border-radius: 4px; padding: 3px 7px; font: inherit; cursor: pointer; margin: 1px; }
-    button:hover { background: #4b56a6; }
-    button.on { background: #e0a400; color: #111; }
-    button.danger { background: #8a2f3c; }
-    button.go { background: #2f8a4a; }
-    textarea, input { background: #10132a; color: #e6e8f5; border: 1px solid #3b4486; border-radius: 4px; font: 11px/1.35 ui-monospace, monospace;
-                      box-sizing: border-box; user-select: text; }
-    textarea { width: 100%; height: 170px; resize: vertical; padding: 4px; }
-    input { padding: 2px 4px; }
-    .row { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin-top: 3px; }
-    .st { font: 11px/1.5 ui-monospace, monospace; background: #10132a; padding: 4px 6px; border-radius: 4px; }
-    .cap { display: flex; align-items: center; gap: 3px; padding: 2px 0; border-bottom: 1px solid #262b52; }
-    .cap .t { flex: 1; font: 11px ui-monospace, monospace; }
-    .cap .k { display: inline-block; min-width: 54px; color: #9aa3d9; }
-    .caps { max-height: 150px; overflow: auto; }
-    .hint { color: #8a90b8; font-size: 11px; }
-    .err { color: #ff8a8a; }
-    .toast { position: fixed; left: 50%; top: 14px; transform: translateX(-50%); background: #111; color: #fff; padding: 6px 12px;
-             border-radius: 6px; font: 13px system-ui, sans-serif; z-index: 2147483647; opacity: 0; transition: opacity .2s; pointer-events: none; }
-    .toast.show { opacity: .95; }
-    label { display: inline-flex; gap: 3px; align-items: center; }
+    * { box-sizing: border-box; }
+    .p { position: fixed; top: 64px; right: 12px; width: 360px; max-height: calc(100vh - 84px); display: flex; flex-direction: column;
+         background: #161a33; color: #e9ecff; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; border-radius: 12px;
+         box-shadow: 0 10px 30px rgba(0,0,0,.55); border: 1px solid #2d3463; z-index: 2147483647; user-select: none; overflow: hidden; }
+    .p.min { width: auto; min-width: 220px; }
+    .p.min .tabs, .p.min .main, .p.min .banner { display: none; }
+
+    .hd { display: flex; align-items: center; gap: 8px; padding: 9px 10px 9px 14px; background: #20264d; cursor: move; }
+    .logo { line-height: 26px; font-weight: 800; letter-spacing: .02em; }
+    .logo b { color: #ffd23f; }
+    .chip { flex: 1; line-height: 26px; text-align: right; font-size: 12px; color: #aab2e8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chip.live { color: #6be38f; }
+    .icon { background: transparent; color: #aab2e8; border: 0; font-size: 16px; width: 26px; height: 26px; border-radius: 6px; cursor: pointer; padding: 0; }
+    .icon:hover { background: #2d3463; color: #fff; }
+
+    .banner { display: none; padding: 10px 14px; font-size: 13px; gap: 10px; align-items: center; }
+    .banner.show { display: flex; }
+    .banner .txt { flex: 1; }
+    .banner.ready { background: #ffd23f; color: #1a1a1a; }
+    .banner.play { background: #2f6fe0; color: #fff; }
+    .banner.pause { background: #2d3463; color: #fff; }
+    .banner button { flex: none; }
+
+    .tabs { display: flex; background: #1b2042; border-bottom: 1px solid #2d3463; }
+    .tab { flex: 1; background: transparent; border: 0; color: #aab2e8; padding: 9px 4px; font: 600 13px system-ui, sans-serif; cursor: pointer;
+           border-bottom: 3px solid transparent; }
+    .tab:hover { color: #fff; }
+    .tab.on { color: #fff; border-bottom-color: #ffd23f; }
+
+    .main { overflow: auto; padding: 14px; }
+    .pane { display: none; }
+    .pane.on { display: block; }
+
+    h3 { margin: 0 0 6px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: #8f98d6; }
+    p { margin: 0 0 10px; }
+    .muted { color: #8f98d6; font-size: 12px; }
+    .track { font-size: 15px; font-weight: 700; margin-bottom: 12px; }
+    .track span { color: #8f98d6; font-weight: 400; font-size: 12px; display: block; }
+
+    button { white-space: nowrap; font: 600 13px system-ui, sans-serif; border: 0; border-radius: 8px; padding: 7px 12px; cursor: pointer; color: #fff; background: #333b74; }
+    button:hover { filter: brightness(1.15); }
+    button:disabled { opacity: .45; cursor: default; filter: none; }
+    .big { width: 100%; padding: 12px; font-size: 15px; border-radius: 10px; margin-top: 4px; }
+    .yellow { background: #ffd23f; color: #1a1a1a; }
+    .green { background: #2fa35a; }
+    .red { background: #c2414f; }
+    .ghost { background: transparent; border: 1px solid #3a427f; color: #d5daff; }
+    .sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+
+    .steps { counter-reset: s; margin: 0 0 12px; padding: 0; list-style: none; }
+    .steps li { counter-increment: s; position: relative; padding: 0 0 8px 30px; }
+    .steps li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 20px; height: 20px; border-radius: 50%;
+                        background: #ffd23f; color: #1a1a1a; font-weight: 800; font-size: 12px; display: flex; align-items: center; justify-content: center; }
+
+    .pick { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; max-height: 210px; overflow: auto; }
+    .opt { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; background: #1f2550; border: 2px solid transparent; cursor: pointer; }
+    .opt:hover { background: #262d5e; }
+    .opt.on { border-color: #ffd23f; }
+    .opt .dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid #8f98d6; flex: none; }
+    .opt.on .dot { border-color: #ffd23f; background: #ffd23f; box-shadow: inset 0 0 0 2px #1f2550; }
+    .opt .who { flex: 1; min-width: 0; }
+    .opt .who div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .time { font: 700 15px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+    .empty { background: #1f2550; border-radius: 10px; padding: 12px; }
+    .empty b { color: #ffd23f; }
+
+    .live { background: #1f2550; border-radius: 12px; padding: 14px; text-align: center; margin-bottom: 10px; }
+    .live .best { font: 800 34px ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: .02em; }
+    .live .gain { font-size: 18px; font-weight: 800; color: #6be38f; margin-top: 2px; }
+    .live .gain.zero { color: #8f98d6; font-weight: 600; font-size: 14px; }
+    .live .sub { color: #8f98d6; font-size: 12px; margin-top: 8px; }
+    .spin { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #6be38f; margin-right: 6px; animation: pulse 1s infinite; }
+    @keyframes pulse { 50% { opacity: .25; } }
+    .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .row > .grow { flex: 1; }
+
+    .card { background: #1f2550; border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+    .card .top { display: flex; align-items: baseline; gap: 8px; }
+    .card .top .name { flex: 1; font-weight: 700; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card .meta { color: #8f98d6; font-size: 12px; margin: 2px 0 8px; }
+    .card .row button { flex: 1; padding-left: 4px; padding-right: 4px; }
+
+    input, textarea, select { font: 12px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: #0f1330; color: #e9ecff;
+      border: 1px solid #3a427f; border-radius: 8px; padding: 7px 9px; user-select: text; outline: none; }
+    input:focus, textarea:focus, select:focus { border-color: #ffd23f; }
+    select { font-family: system-ui, sans-serif; }
+    textarea { width: 100%; height: 190px; resize: vertical; }
+
+    details { background: #1b2042; border-radius: 10px; margin-bottom: 8px; }
+    summary { cursor: pointer; padding: 10px 12px; font-weight: 700; list-style: none; }
+    summary::-webkit-details-marker { display: none; }
+    summary::before { content: "▸"; display: inline-block; width: 16px; color: #8f98d6; }
+    details[open] summary::before { content: "▾"; }
+    details > .in { padding: 0 12px 12px; }
+    .seg { display: flex; background: #0f1330; border-radius: 8px; padding: 3px; gap: 3px; }
+    .seg button { flex: 1; background: transparent; padding: 5px 0; font-size: 12px; }
+    .seg button.on { background: #ffd23f; color: #1a1a1a; }
+    kbd { background: #0f1330; border: 1px solid #3a427f; border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font: 11px ui-monospace, monospace; }
+    .keys { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12px; color: #c6ccf5; margin-top: 10px; }
+    label.cb { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px; cursor: pointer; }
+    label.cb input { margin-top: 2px; }
+    .frame { font: 12px ui-monospace, monospace; color: #c6ccf5; }
+
+    .toast { position: fixed; left: 50%; top: 16px; transform: translateX(-50%) translateY(-8px); background: #0f1330; color: #fff;
+             padding: 10px 16px; border-radius: 10px; border: 1px solid #3a427f; font: 14px system-ui, sans-serif; z-index: 2147483647;
+             opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; max-width: 80vw; text-align: center;
+             box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+    .toast.show { opacity: 1; transform: translateX(-50%); }
   `;
 
   function el(tag, attrs, ...kids) {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null) continue;
       if (k === 'on') for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
       else if (k === 'class') e.className = v;
+      else if (k === 'style') e.style.cssText = v;
       else if (k in e) e[k] = v;
       else e.setAttribute(k, v);
     }
-    for (const kid of kids) if (kid != null) e.append(kid);
+    for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid);
     return e;
   }
 
@@ -994,51 +1137,192 @@
     TAS.ui.toast.textContent = msg;
     TAS.ui.toast.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => TAS.ui.toast.classList.remove('show'), 3500);
+    toastTimer = setTimeout(() => TAS.ui.toast.classList.remove('show'), 4000);
   }
 
   let renderQueued = false;
   function scheduleRender() {
     if (renderQueued) return;
     renderQueued = true;
-    requestAnimationFrame(() => { renderQueued = false; renderStatus(); });
+    requestAnimationFrame(() => { renderQueued = false; renderAll(); });
+  }
+  function renderAll() { renderStatus(); renderBot(); renderCaptures(); }
+
+  function showTab(name) {
+    TAS.tab = name;
+    const ui = TAS.ui;
+    if (!ui) return;
+    for (const [k, b] of Object.entries(ui.tabs)) b.classList.toggle('on', k === name);
+    for (const [k, p] of Object.entries(ui.panes)) p.classList.toggle('on', k === name);
+    if (TAS.panelHidden) togglePanel();
   }
 
+  // --- en-tête et bandeau -----------------------------------------------------
   function renderStatus() {
     const ui = TAS.ui;
     if (!ui) return;
-    const tc = TAS.rt ? (TAS.rt.timeCtl ? 'oui' : 'non (mode secours)') : 'en attente d\'une course';
-    let lecture = 'aucune';
-    if (TAS.driving) lecture = `en cours (${TAS.driveIdx}/${TAS.driveN})`;
-    else if (TAS.armed) lecture = `armé - ${TAS.armInfo}`;
-    ui.st.textContent =
-      `Frame   ${TAS.frames}  (${fmtTime(TAS.frames)})\n` +
-      `Temps   ${TAS.paused ? 'PAUSE' : 'x' + TAS.speed}\n` +
-      `TAS     ${lecture}\n` +
-      `Ctrl temps : ${tc}`;
-    ui.pause.textContent = TAS.paused ? '▶ Reprendre' : '⏸ Pause';
-    ui.pause.classList.toggle('on', TAS.paused);
-    for (const b of ui.speedBtns) b.classList.toggle('on', +b.dataset.s === TAS.speed);
-    ui.disarm.style.display = TAS.armed ? '' : 'none';
+    let chip = '', live = false;
+    if (BOT.running && BOT.best != null) {
+      const g = BOT.start - BOT.best;
+      chip = `🤖 ${fmtTime(BOT.best)}` + (g > 0 ? `  (−${g} ms)` : '  (cherche…)');
+      live = true;
+    }
+    else if (BOT.running) chip = '🤖 démarrage…';
+    else if (TAS.driving && TAS.carStarted) chip = '▶ lecture du TAS';
+    else if (TAS.armed) chip = '▶ prêt à rejouer';
+    else if (TAS.paused) chip = '⏸ pause';
+    else if (TAS.speed !== 1) chip = `ralenti x${TAS.speed}`;
+    ui.chip.textContent = chip;
+    ui.chip.classList.toggle('live', live);
+
+    const b = ui.banner;
+    b.className = 'banner';
+    ui.bannerBtn.onclick = null;
+    if (TAS.driving && TAS.carStarted) {
+      b.classList.add('show', 'play');
+      ui.bannerTxt.textContent = 'Le TAS conduit… ne touche à rien.';
+      ui.bannerBtn.textContent = 'Arrêter';
+      ui.bannerBtn.onclick = disarm;
+    } else if (TAS.armed) {
+      b.classList.add('show', 'ready');
+      ui.bannerTxt.textContent = TAS.armedCode
+        ? 'Prêt ! Roule un peu, fais restart (T), puis appuie sur ↑.'
+        : 'Prêt ! Appuie sur ↑ pour lancer la run (fais restart avec T si tu as déjà roulé).';
+      ui.bannerBtn.textContent = 'Annuler';
+      ui.bannerBtn.onclick = disarm;
+    } else if (TAS.paused) {
+      b.classList.add('show', 'pause');
+      ui.bannerTxt.textContent = `⏸ Jeu en pause à la frame ${TAS.frames}. F8 pour reprendre, F9 pour avancer d'une frame.`;
+      ui.bannerBtn.textContent = 'Reprendre';
+      ui.bannerBtn.onclick = togglePause;
+    }
+
+    // onglet Avancé
+    ui.pauseBtn.textContent = TAS.paused ? '▶ Reprendre' : '⏸ Pause';
+    for (const btn of ui.speedBtns) btn.classList.toggle('on', +btn.dataset.s === TAS.speed);
+    ui.frame.textContent = `Frame ${TAS.frames}  ·  ${fmtTime(TAS.frames)}`;
   }
 
+  // --- onglet Bot -------------------------------------------------------------
+  let botView = '';
+  function renderBot() {
+    const ui = TAS.ui;
+    if (!ui) return;
+    const pane = ui.panes.bot;
+    const key = TAS.lastTrackKey;
+    const view = BOT.running ? 'run' : (BOT.best != null && BOT.best < BOT.start ? 'done' : 'idle');
+    const sig = view + '|' + key + '|' + TAS.captures.length + '|' + TAS.captures.map((c) => c.code.length + (c.who || '') + c.frames).join() +
+      '|' + (TAS.trackNames[key] || '') + '|' + BOT.msg + '|' + TAS.botPick + '|' + (BOT.best < BOT.start);
+    if (sig !== botView) {
+      botView = sig;
+      pane.textContent = '';
+      if (view === 'idle') buildBotIdle(pane, key);
+      else buildBotLive(pane, view);
+    }
+    if (view !== 'idle') {
+      const secs = Math.max(1, (Date.now() - BOT.t0) / 1000);
+      const gain = BOT.best != null ? BOT.start - BOT.best : 0;
+      ui.liveBest.textContent = BOT.best != null ? fmtTime(BOT.best) : '…';
+      ui.liveGain.textContent = gain > 0 ? `−${gain} ms` : (BOT.running ? 'cherche une amélioration…' : 'pas d\'amélioration');
+      ui.liveGain.className = 'gain' + (gain > 0 ? '' : ' zero');
+      const mm = Math.floor(secs / 60), ss = Math.floor(secs % 60);
+      ui.liveSub.textContent = `départ ${fmtTime(BOT.start || 0)}  ·  ${BOT.tries} essais  ·  ${(BOT.tries / secs).toFixed(1)}/s  ·  ${mm}:${String(ss).padStart(2, '0')}`;
+    }
+  }
+
+  function buildBotIdle(pane, key) {
+    if (!key) {
+      pane.append(
+        el('p', {}, 'Le bot améliore une run tout seul : il essaie des milliers de petites variantes et garde les plus rapides.'),
+        el('div', { class: 'empty' }, el('b', {}, 'Lance une piste dans le jeu pour commencer.')));
+      return;
+    }
+    pane.append(el('div', { class: 'track' }, el('span', {}, 'Piste actuelle'), trackLabel(key)));
+    if (BOT.msg) pane.append(el('div', { class: 'empty', style: 'margin-bottom:10px;border:1px solid #c2414f' }, BOT.msg));
+
+    const runs = TAS.captures.filter((c) => isFinished(c) && (c.trackKey === key || !c.trackKey))
+      .sort((a, b) => (a.trackKey === key) - (b.trackKey === key) || a.frames - b.frames)
+      .sort((a, b) => (b.trackKey === key) - (a.trackKey === key));
+    if (!runs.length) {
+      pane.append(
+        el('h3', {}, 'Il faut d\'abord une run de départ'),
+        el('div', { class: 'empty' },
+          el('ol', { class: 'steps', style: 'margin:0' },
+            el('li', {}, 'Ouvre le ', el('b', {}, 'classement'), ' de cette piste, clique sur un joueur puis sur ', el('b', {}, 'Watch'), '.'),
+            el('li', { style: 'padding-bottom:0' }, 'Ou fais une course ', el('b', {}, 'jusqu\'à l\'arrivée'), '.')),
+          el('p', { class: 'muted', style: 'margin:10px 0 0' }, 'La run apparaîtra ici automatiquement.')));
+      return;
+    }
+    if (!runs.some((c) => c.code === TAS.botPick)) TAS.botPick = runs[0].code;
+    pane.append(el('h3', {}, 'Run de départ'));
+    const pick = el('div', { class: 'pick' });
+    for (const c of runs) {
+      pick.append(el('div', { class: 'opt' + (c.code === TAS.botPick ? ' on' : ''), on: { click: () => { TAS.botPick = c.code; renderBot(); } } },
+        el('span', { class: 'dot' }),
+        el('div', { class: 'who' }, el('div', {}, kindLabel(c)),
+          el('div', { class: 'muted' }, c.trackKey === key ? 'cette piste' : 'piste inconnue')),
+        el('span', { class: 'time' }, fmtTime(c.frames))));
+    }
+    pane.append(pick,
+      el('button', { class: 'big yellow', on: { click: () => {
+        const c = TAS.captures.find((x) => x.code === TAS.botPick);
+        if (c) startBotCode(c.code, c.trackKey);
+      } } }, '🤖  Lancer le bot'),
+      el('button', { class: 'ghost', style: 'width:100%;margin-top:6px', on: { click: () => playCode(TAS.botPick) } }, '▶  Regarder cette run'),
+      el('p', { class: 'muted', style: 'margin:10px 0 0' }, 'Laisse l\'onglet du jeu ouvert. Tu peux arrêter quand tu veux, la meilleure run est gardée.'));
+  }
+
+  function buildBotLive(pane, view) {
+    const ui = TAS.ui;
+    ui.liveBest = el('div', { class: 'best' });
+    ui.liveGain = el('div', { class: 'gain' });
+    ui.liveSub = el('div', { class: 'sub' });
+    pane.append(el('div', { class: 'track' }, el('span', {}, view === 'run' ? 'Le bot travaille sur' : 'Résultat du bot'), trackLabel(BOT.trackKey)));
+    pane.append(el('div', { class: 'live' },
+      el('div', { class: 'muted' }, view === 'run' ? el('span', { class: 'spin' }) : null, view === 'run' ? 'Meilleur temps trouvé' : 'Meilleur temps'),
+      ui.liveBest, ui.liveGain, ui.liveSub));
+    if (view === 'run') {
+      pane.append(
+        el('div', { class: 'row' },
+          el('button', { class: 'big red grow', on: { click: stopBot } }, '■  Arrêter'),
+          el('button', { class: 'big green grow', disabled: BOT.best >= BOT.start, on: { click: () => playCode(BOT.bestCode) } }, '▶  Regarder')),
+        el('p', { class: 'muted', style: 'margin:10px 0 0' }, 'Les gains sont rapides au début, puis ralentissent. Laisse tourner plusieurs minutes pour un bon résultat.'));
+    } else {
+      pane.append(
+        el('button', { class: 'big green', on: { click: () => playCode(BOT.bestCode) } }, '▶  Regarder la run'),
+        el('div', { class: 'row', style: 'margin-top:6px' },
+          el('button', { class: 'ghost grow', on: { click: () => startBotCode(BOT.bestCode, BOT.trackKey) } }, '🤖 Continuer'),
+          el('button', { class: 'ghost grow', on: { click: () => copy(BOT.bestCode, 'Code de la run') } }, '📋 Copier'),
+          el('button', { class: 'ghost grow', on: { click: () => { BOT.best = BOT.start = null; BOT.msg = ''; botView = ''; renderBot(); } } }, '↺ Nouveau')),
+        el('p', { class: 'muted', style: 'margin:10px 0 0' }, 'La run est aussi rangée dans « Mes runs ».'));
+    }
+  }
+
+  // --- onglet Mes runs --------------------------------------------------------
+  let capsView = '';
   function renderCaptures() {
     const ui = TAS.ui;
     if (!ui) return;
-    ui.caps.textContent = '';
+    const sig = TAS.captures.map((c) => c.code.length + c.kind + c.frames + (c.who || '') + (c.trackKey || '')).join() + JSON.stringify(TAS.trackNames);
+    if (sig === capsView) return;
+    capsView = sig;
+    const list = ui.capsList;
+    list.textContent = '';
     if (!TAS.captures.length) {
-      ui.caps.append(el('div', { class: 'hint' }, 'Rien pour l\'instant. Regarde un replay du classement, ou termine une course : les inputs apparaissent ici.'));
+      list.append(el('div', { class: 'empty' }, 'Aucune run pour l\'instant. Regarde un replay du classement (', el('b', {}, 'Watch'), ') ou termine une course : elle apparaîtra ici.'));
       return;
     }
     TAS.captures.forEach((c, i) => {
-      const label = `${fmtTime(c.frames)}${c.tas ? ' (TAS)' : ''}`;
-      ui.caps.append(el('div', { class: 'cap', title: new Date(c.at).toLocaleString() },
-        el('span', { class: 't' }, el('span', { class: 'k' }, c.kind), label),
-        el('button', { on: { click: () => loadCode(c.code) }, title: 'Mettre dans l\'éditeur' }, 'Éditer'),
-        el('button', { on: { click: async () => { if (BOT.running) { toast('Le bot tourne déjà.'); return; } if (await loadCode(c.code)) startBot(c.trackKey); } }, title: 'Le bot améliore cette run tout seul' }, '🤖'),
-        el('button', { on: { click: () => copy(c.code, 'Code') }, title: 'Copier le code du replay' }, 'Code'),
-        el('button', { class: 'danger', on: { click: () => { TAS.captures.splice(i, 1); saveStore(); renderCaptures(); } } }, '×'),
-      ));
+      const when = new Date(c.at);
+      list.append(el('div', { class: 'card' },
+        el('div', { class: 'top' }, el('span', { class: 'name' }, kindLabel(c)), el('span', { class: 'time' }, fmtTime(c.frames))),
+        el('div', { class: 'meta' }, `${trackLabel(c.trackKey)}  ·  ${when.toLocaleDateString()} ${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`),
+        el('div', { class: 'row' },
+          el('button', { class: 'sm green', title: 'La voiture refait cette run toute seule', on: { click: () => playCode(c.code) } }, '▶ Regarder'),
+          el('button', { class: 'sm', title: 'Le bot améliore cette run', disabled: !isFinished(c), on: { click: () => { showTab('bot'); startBotCode(c.code, c.trackKey); } } }, '🤖 Améliorer'),
+          el('button', { class: 'sm', title: 'Copier le code pour le partager', on: { click: () => copy(c.code, 'Code de la run') } }, '📋'),
+          el('button', { class: 'sm', title: 'Voir et modifier les inputs', on: { click: async () => { if (await loadCode(c.code)) { showTab('adv'); ui.edDetails.open = true; } } } }, '✎'),
+          el('button', { class: 'sm red', title: 'Supprimer', style: 'flex:none', on: { click: () => { TAS.captures.splice(i, 1); saveStore(); renderAll(); } } }, '🗑'))));
     });
   }
 
@@ -1046,21 +1330,21 @@
     const sel = TAS.ui.slotSel;
     sel.textContent = '';
     const names = Object.keys(TAS.slots).sort();
-    sel.append(el('option', { value: '' }, names.length ? '— sauvegardes —' : '(aucune sauvegarde)'));
+    sel.append(el('option', { value: '' }, names.length ? 'Choisir une sauvegarde…' : 'Aucune sauvegarde'));
     for (const n of names) sel.append(el('option', { value: n }, n));
   }
 
   function setEditor(text) {
     TAS.editor = text;
-    TAS.ui.ta.value = text;
+    if (TAS.ui) TAS.ui.ta.value = text;
     saveStore();
   }
 
-  async function loadCode(code) {
+  async function loadCode(code, quiet) {
     try {
       const tg = await decodeCode(code);
       setEditor(eventsToText(togglesToEvents(tg)));
-      toast('Inputs chargés dans l\'éditeur.');
+      if (!quiet) toast('Inputs chargés dans l\'éditeur (onglet Avancé).');
       return true;
     } catch (e) {
       toast('Code invalide : ' + e.message);
@@ -1085,115 +1369,172 @@
       else dedup.push(e);
     }
     setEditor(eventsToText(dedup));
-    toast(`Inputs à partir de la frame ${from} décalés de ${delta}.`);
+    toast(`Inputs à partir de la frame ${from} décalés de ${delta} ms.`);
+  }
+
+  async function importCode(text) {
+    const code = text.trim();
+    if (!code) { toast('Colle d\'abord un code.'); return; }
+    let tg;
+    try { tg = await decodeCode(code); } catch (e) { toast('Ce code n\'est pas valide.'); return; }
+    const last = Math.max(0, ...tg.flat());
+    const key = TAS.lastTrackKey;
+    const track = key && tracks.get(key);
+    if (track && TAS.simUrl) {
+      toast('Run importée, calcul de son temps…');
+      const sim = makeEvalSim(track);
+      const fin = await sim.run(code, Math.min(MAX_FRAMES, last + 120000));
+      sim.close();
+      if (fin != null) {
+        await addCapture('import', code, fin, { trackKey: key });
+        toast(`Run importée : ${fmtTime(fin)} sur ${trackLabel(key)}.`);
+        return;
+      }
+    }
+    await addCapture('import', code, last);
+    toast('Run importée. Ouvre sa piste pour que le bot puisse l\'utiliser.');
   }
 
   function buildUI() {
     const host = el('div', { id: 'polytrack-tas' });
     const root = host.attachShadow({ mode: 'open' });
     root.append(el('style', {}, CSS));
+    const ui = TAS.ui = { host };
 
-    const st = el('div', { class: 'st' });
-    st.style.whiteSpace = 'pre';
-    const speedBtns = [1, 0.5, 0.25, 0.1, 0.05].map((s) =>
-      el('button', { 'data-s': String(s), on: { click: () => { if (s === 1 || needTimeCtl()) setSpeed(s); } } }, `x${s}`));
-    const pause = el('button', { on: { click: togglePause } }, '⏸ Pause');
-    const ta = el('textarea', { spellcheck: false, placeholder: '0 up\n1520 up right\n1780 up\n…' });
-    ta.value = TAS.editor;
-    ta.addEventListener('input', () => { TAS.editor = ta.value; saveStore(); });
-    const codeIn = el('input', { placeholder: 'Coller un code de replay ici', style: 'flex:1' });
-    const stopIn = el('input', { type: 'number', min: '0', placeholder: 'frame', style: 'width:70px' });
-    const fromIn = el('input', { type: 'number', min: '0', placeholder: 'dès frame', style: 'width:72px' });
-    const deltaIn = el('input', { type: 'number', placeholder: '± frames', style: 'width:64px' });
-    const slotSel = el('select', { style: 'flex:1;background:#10132a;color:#e6e8f5;border:1px solid #3b4486;border-radius:4px' });
-    const out = el('textarea', { readOnly: true, style: 'display:none;height:60px;margin-top:4px' });
-    const disarmBtn = el('button', { class: 'danger', on: { click: disarm } }, '■ Désarmer');
-    const caps = el('div', { class: 'caps' });
-    const botSt = el('div', { class: 'st', style: 'white-space:pre;margin:4px 0' });
-    const botStart = el('button', { class: 'go', on: { click: () => startBot(null) } }, '🤖 Améliorer la run de l\'éditeur');
-    const botStop = el('button', { class: 'danger', style: 'display:none', on: { click: stopBot } }, '■ Stop');
-    const blockCb = el('input', { type: 'checkbox', checked: TAS.blockAll, on: { change: (e) => { TAS.blockAll = e.target.checked; saveStore(); } } });
-    const noTcCb = el('input', { type: 'checkbox', checked: TAS.noTimeCtl, on: { change: (e) => { TAS.noTimeCtl = e.target.checked; saveStore(); toast('Pris en compte au prochain rechargement de la page.'); } } });
+    // En-tête
+    ui.chip = el('span', { class: 'chip' });
+    const minBtn = el('button', { class: 'icon', title: 'Réduire / agrandir (F4)', on: { click: () => togglePanel() } }, '–');
+    const hd = el('div', { class: 'hd' }, el('span', { class: 'logo' }, 'PolyTrack ', el('b', {}, 'TAS')), ui.chip, minBtn);
+    ui.minBtn = minBtn;
+
+    // Bandeau d'état
+    ui.bannerTxt = el('span', { class: 'txt' });
+    ui.bannerBtn = el('button', { class: 'sm ghost', style: 'border-color:currentColor;color:inherit' });
+    ui.banner = el('div', { class: 'banner' }, ui.bannerTxt, ui.bannerBtn);
+
+    // Onglets
+    ui.tabs = {
+      bot: el('button', { class: 'tab', on: { click: () => showTab('bot') } }, '🤖 Bot'),
+      runs: el('button', { class: 'tab', on: { click: () => showTab('runs') } }, '📼 Mes runs'),
+      adv: el('button', { class: 'tab', on: { click: () => showTab('adv') } }, '⚙ Avancé'),
+    };
+    ui.panes = { bot: el('div', { class: 'pane' }), runs: el('div', { class: 'pane' }), adv: el('div', { class: 'pane' }) };
+
+    // --- Mes runs
+    const codeIn = el('input', { class: 'grow', placeholder: 'Coller un code de run…' });
+    ui.capsList = el('div', { style: 'margin-top:12px' });
+    ui.panes.runs.append(
+      el('p', { class: 'muted' }, 'Toutes les runs que tu regardes ou que tu termines sont enregistrées ici automatiquement.'),
+      el('div', { class: 'row' }, codeIn, el('button', { on: { click: () => { importCode(codeIn.value); codeIn.value = ''; } } }, 'Importer')),
+      ui.capsList);
+
+    // --- Avancé
+    ui.speedBtns = [1, 0.5, 0.25, 0.1, 0.05].map((s) =>
+      el('button', { 'data-s': String(s), on: { click: () => { if (s === 1 || needTimeCtl()) setSpeed(s); } } }, s === 1 ? 'Normal' : `x${s}`));
+    ui.pauseBtn = el('button', { class: 'grow', on: { click: togglePause } }, '⏸ Pause');
+    ui.frame = el('div', { class: 'frame', style: 'margin:8px 0' });
+    const timeSec = el('details', { open: true }, el('summary', {}, '⏱ Ralenti et image par image'),
+      el('div', { class: 'in' },
+        el('p', { class: 'muted' }, 'Pour faire un TAS à la main : ralentis ou mets en pause, puis avance image par image en tenant les touches voulues.'),
+        el('div', { class: 'seg' }, ...ui.speedBtns),
+        ui.frame,
+        el('div', { class: 'row' }, ui.pauseBtn,
+          el('button', { on: { click: () => step(1) } }, '+1'),
+          el('button', { on: { click: () => step(10) } }, '+10'),
+          el('button', { on: { click: () => step(100) } }, '+100')),
+        el('div', { class: 'keys' },
+          el('span', {}, el('kbd', {}, 'F8')), el('span', {}, 'pause / reprendre'),
+          el('span', {}, el('kbd', {}, 'F9')), el('span', {}, 'avancer d\'1 frame (Maj : 10, Ctrl : 100)'),
+          el('span', {}, el('kbd', {}, 'F7')), el('span', {}, 'changer la vitesse'),
+          el('span', {}, el('kbd', {}, 'F4')), el('span', {}, 'réduire ce panneau'))));
+
+    ui.ta = el('textarea', { spellcheck: false, placeholder: '0 up\n1520 up right\n1780 up' });
+    ui.ta.value = TAS.editor;
+    ui.ta.addEventListener('input', () => { TAS.editor = ui.ta.value; saveStore(); });
+    const stopIn = el('input', { type: 'number', min: '0', placeholder: 'frame', style: 'width:90px' });
+    const fromIn = el('input', { type: 'number', min: '0', placeholder: 'dès frame', style: 'width:90px' });
+    const deltaIn = el('input', { type: 'number', placeholder: '± ms', style: 'width:70px' });
+    ui.out = el('textarea', { readOnly: true, style: 'display:none;height:60px;margin-top:6px' });
+    ui.edDetails = el('details', {}, el('summary', {}, '✎ Éditeur d\'inputs'),
+      el('div', { class: 'in' },
+        el('p', { class: 'muted' }, 'Une ligne par changement : la frame (1 frame = 1 ms) puis les touches tenues. Ex. ', el('code', {}, '1504 up left'), '. « - » = aucune touche.'),
+        ui.ta,
+        el('div', { class: 'row', style: 'margin-top:6px' },
+          el('button', { class: 'green grow', on: { click: () => arm(null) } }, '▶ Jouer'),
+          el('button', { class: 'grow', on: { click: () => { showTab('bot'); startBot(null); } } }, '🤖 Améliorer'),
+          el('button', { class: 'ghost', on: { click: () => {
+            try { setEditor(eventsToText(textToEvents(TAS.editor))); toast('Aucune erreur, texte remis en forme.'); } catch (e) { toast('Erreur : ' + e.message); }
+          } } }, 'Vérifier')),
+        el('div', { class: 'row', style: 'margin-top:6px' },
+          el('button', { class: 'ghost grow', on: { click: () => copy(TAS.editor, 'Texte') } }, '📋 Copier le texte'),
+          el('button', { class: 'ghost grow', on: { click: async () => {
+            try { copy(await encodeToggles(eventsToToggles(textToEvents(TAS.editor))), 'Code'); } catch (e) { toast('Erreur : ' + e.message); }
+          } } }, '📋 Copier le code')),
+        ui.out,
+        el('h3', { style: 'margin-top:12px' }, 'Rejouer puis reprendre la main'),
+        el('div', { class: 'row' }, el('span', {}, 'Jusqu\'à la frame'), stopIn,
+          el('button', { class: 'green', on: { click: () => {
+            const f = parseInt(stopIn.value, 10);
+            if (!Number.isFinite(f) || f < 0) { toast('Indique la frame où reprendre la main.'); return; }
+            arm(f);
+          } } }, '▶ Go')),
+        el('h3', { style: 'margin-top:12px' }, 'Décaler les inputs'),
+        el('div', { class: 'row' }, fromIn, deltaIn,
+          el('button', { on: { click: () => {
+            const f = parseInt(fromIn.value, 10), d = parseInt(deltaIn.value, 10);
+            if (Number.isFinite(f) && Number.isFinite(d) && d !== 0) shiftFrames(f, d); else toast('Indique une frame et un décalage.');
+          } } }, 'Décaler'))));
+
+    ui.slotSel = el('select', { class: 'grow' });
+    const nameIn = el('input', { class: 'grow', placeholder: 'Nom de la sauvegarde' });
+    const saveSec = el('details', {}, el('summary', {}, '💾 Sauvegardes de l\'éditeur'),
+      el('div', { class: 'in' },
+        el('div', { class: 'row' }, ui.slotSel,
+          el('button', { on: { click: () => { if (ui.slotSel.value) { setEditor(TAS.slots[ui.slotSel.value]); toast('Sauvegarde chargée dans l\'éditeur.'); } } } }, 'Charger'),
+          el('button', { class: 'red', on: { click: () => { if (ui.slotSel.value) { delete TAS.slots[ui.slotSel.value]; saveStore(); renderSlots(); } } } }, '🗑')),
+        el('div', { class: 'row', style: 'margin-top:6px' }, nameIn,
+          el('button', { on: { click: () => {
+            const n = nameIn.value.trim();
+            if (!n) { toast('Donne un nom à la sauvegarde.'); return; }
+            TAS.slots[n] = TAS.editor; saveStore(); renderSlots(); nameIn.value = ''; toast('Sauvegardé.');
+          } } }, 'Sauver'))));
+
+    const optSec = el('details', {}, el('summary', {}, '⚙ Options'),
+      el('div', { class: 'in' },
+        el('label', { class: 'cb' },
+          el('input', { type: 'checkbox', checked: TAS.blockAll, on: { change: (e) => { TAS.blockAll = e.target.checked; saveStore(); } } }),
+          el('span', {}, 'Ne jamais envoyer mes temps au classement', el('div', { class: 'muted' }, 'Les runs faites avec le TAS ou le bot ne sont jamais envoyées, même sans cette option.'))),
+        el('label', { class: 'cb' },
+          el('input', { type: 'checkbox', checked: TAS.noTimeCtl, on: { change: (e) => { TAS.noTimeCtl = e.target.checked; saveStore(); toast('Recharge la page pour appliquer.'); } } }),
+          el('span', {}, 'Mode secours', el('div', { class: 'muted' }, 'À cocher seulement si le jeu ne se charge plus. Désactive pause et ralenti.')))));
+
+    ui.panes.adv.append(timeSec, ui.edDetails, saveSec, optSec);
 
     const panel = el('div', { class: 'p' + (TAS.panelHidden ? ' min' : '') },
-      el('div', { class: 'hd' }, el('span', {}, 'PolyTrack TAS'),
-        el('button', { title: 'Réduire (F4)', on: { click: () => togglePanel() } }, '–')),
-      el('div', { class: 'body' },
-        el('div', { class: 'sec' }, st),
-        el('div', { class: 'sec' }, el('h4', {}, 'Temps'),
-          el('div', { class: 'row' }, ...speedBtns),
-          el('div', { class: 'row' }, pause,
-            el('button', { on: { click: () => step(1) } }, '+1'),
-            el('button', { on: { click: () => step(10) } }, '+10'),
-            el('button', { on: { click: () => step(100) } }, '+100'),
-            el('button', { on: { click: () => step(1000) } }, '+1000')),
-          el('div', { class: 'hint' }, 'F8 pause · F9 +1 frame (Maj +10, Ctrl +100) · F7 vitesse · F4 panneau')),
-        el('div', { class: 'sec' }, el('h4', {}, 'Runs capturées'), caps),
-        el('div', { class: 'sec' }, el('h4', {}, '🤖 Bot (TAS automatique)'),
-          el('div', { class: 'hint' }, 'Clique 🤖 sur une run ci-dessus : le bot essaie des milliers de petites variantes et garde les plus rapides. Laisse tourner, puis Stop et ▶ Jouer le TAS.'),
-          botSt,
-          el('div', { class: 'row' }, botStart, botStop)),
-        el('div', { class: 'sec' }, el('h4', {}, 'Éditeur d\'inputs'), ta,
-          el('div', { class: 'row' },
-            el('button', { on: { click: () => copy(TAS.editor, 'Texte') } }, 'Copier texte'),
-            el('button', { on: { click: async () => {
-              try { copy(await encodeToggles(eventsToToggles(textToEvents(TAS.editor))), 'Code'); } catch (e) { toast('Erreur : ' + e.message); }
-            } } }, 'Copier code'),
-            el('button', { on: { click: () => {
-              try { setEditor(eventsToText(textToEvents(TAS.editor))); toast('Texte remis en forme.'); } catch (e) { toast('Erreur : ' + e.message); }
-            } } }, 'Vérifier')),
-          el('div', { class: 'row' }, codeIn,
-            el('button', { on: { click: () => { if (codeIn.value.trim()) loadCode(codeIn.value); codeIn.value = ''; } } }, 'Importer')),
-          el('div', { class: 'row' }, fromIn, deltaIn,
-            el('button', { on: { click: () => {
-              const f = parseInt(fromIn.value, 10), d = parseInt(deltaIn.value, 10);
-              if (Number.isFinite(f) && Number.isFinite(d) && d !== 0) shiftFrames(f, d); else toast('Indique une frame et un décalage.');
-            } } }, 'Décaler')),
-          out),
-        el('div', { class: 'sec' }, el('h4', {}, 'Lecture'),
-          el('div', { class: 'row' },
-            el('button', { class: 'go', on: { click: () => arm(null) } }, '▶ Jouer le TAS'),
-            disarmBtn),
-          el('div', { class: 'row' },
-            el('button', { class: 'go', on: { click: () => {
-              const f = parseInt(stopIn.value, 10);
-              if (!Number.isFinite(f) || f < 0) { toast('Indique la frame où reprendre la main.'); return; }
-              arm(f);
-            } } }, '▶ Jouer jusqu\'à'), stopIn, el('span', { class: 'hint' }, 'puis pause et à toi')),
-          el('div', { class: 'hint' }, 'Après avoir armé, relance la course : les inputs sont rejoués à la frame près. Ta run (TAS + ce que tu joues ensuite) apparaît dans « Runs capturées ».')),
-        el('div', { class: 'sec' }, el('h4', {}, 'Sauvegardes'),
-          el('div', { class: 'row' }, slotSel,
-            el('button', { on: { click: () => { if (slotSel.value) { setEditor(TAS.slots[slotSel.value]); toast('Chargé.'); } } } }, 'Charger'),
-            el('button', { class: 'danger', on: { click: () => { if (slotSel.value) { delete TAS.slots[slotSel.value]; saveStore(); renderSlots(); } } } }, '×')),
-          el('div', { class: 'row' },
-            (() => {
-              const nameIn = el('input', { placeholder: 'nom', style: 'flex:1' });
-              const btn = el('button', { on: { click: () => {
-                const n = nameIn.value.trim();
-                if (!n) { toast('Donne un nom.'); return; }
-                TAS.slots[n] = TAS.editor; saveStore(); renderSlots(); nameIn.value = ''; toast('Sauvegardé.');
-              } } }, 'Sauver');
-              const frag = document.createDocumentFragment();
-              frag.append(nameIn, btn);
-              return frag;
-            })())),
-        el('div', { class: 'sec' }, el('h4', {}, 'Options'),
-          el('div', {}, el('label', {}, blockCb, 'Ne jamais envoyer mes temps au classement')),
-          el('div', {}, el('label', {}, noTcCb, 'Désactiver le contrôle du temps (si le jeu plante)')),
-          el('div', { class: 'hint' }, 'Les runs faites avec le TAS (lecture, pause, ralenti) ne sont jamais envoyées au classement.'))));
+      hd, ui.banner, el('div', { class: 'tabs' }, ...Object.values(ui.tabs)),
+      el('div', { class: 'main' }, ...Object.values(ui.panes)));
+    ui.panel = panel;
+    ui.toast = el('div', { class: 'toast' });
+    root.append(panel, ui.toast);
+    minBtn.textContent = TAS.panelHidden ? '+' : '–';
 
-    const toastEl = el('div', { class: 'toast' });
-    root.append(panel, toastEl);
+    // Cliquer un bouton ne doit pas voler le focus au jeu (sinon les touches n'y arrivent plus).
+    panel.addEventListener('mousedown', (e) => {
+      if (!/^(INPUT|TEXTAREA|SELECT|OPTION)$/.test(e.target.tagName)) {
+        e.preventDefault();
+        const a = root.activeElement;
+        if (a && a.blur) a.blur();
+      }
+    });
 
     // Déplacement du panneau
-    const hd = panel.querySelector('.hd');
     hd.addEventListener('pointerdown', (e) => {
-      if (e.target.tagName === 'BUTTON') return;
+      if (e.target.closest && e.target.closest('button')) return;
       const r = panel.getBoundingClientRect();
       const dx = e.clientX - r.left, dy = e.clientY - r.top;
       const move = (ev) => {
-        panel.style.left = Math.max(0, ev.clientX - dx) + 'px';
-        panel.style.top = Math.max(0, ev.clientY - dy) + 'px';
+        panel.style.left = Math.max(0, Math.min(innerWidth - 60, ev.clientX - dx)) + 'px';
+        panel.style.top = Math.max(0, Math.min(innerHeight - 40, ev.clientY - dy)) + 'px';
         panel.style.right = 'auto';
       };
       const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
@@ -1201,25 +1542,26 @@
       addEventListener('pointerup', up);
     });
 
-    TAS.ui = { host, panel, st, speedBtns, pause, ta, caps, slotSel, out, toast: toastEl, disarm: disarmBtn, botSt, botStart, botStop };
     document.documentElement.append(host);
-    renderStatus();
-    renderCaptures();
+    showTab(TAS.tab || 'bot');
+    renderAll();
     renderSlots();
-    renderBot();
-    setInterval(() => { if (BOT.running) renderBot(); }, 1000);
+    setInterval(() => { if (BOT.running) { renderBot(); renderStatus(); } }, 1000);
   }
 
   function togglePanel() {
     TAS.panelHidden = !TAS.panelHidden;
     TAS.ui.panel.classList.toggle('min', TAS.panelHidden);
+    TAS.ui.minBtn.textContent = TAS.panelHidden ? '+' : '–';
     saveStore();
   }
 
   // Clavier : raccourcis + le jeu ne doit pas recevoir ce qu'on tape dans le panneau.
   function keyGuard(e) {
     const ui = TAS.ui;
-    if (ui && e.composedPath().includes(ui.host)) {
+    // Seuls les champs de texte du panneau gardent le clavier pour eux.
+    const t = e.composedPath()[0];
+    if (ui && t && t.closest && ui.host.shadowRoot.contains(t) && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) {
       e.stopImmediatePropagation();
       return;
     }

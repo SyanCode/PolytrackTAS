@@ -18,29 +18,37 @@ Testé : le replay du 1er du classement de *Summer 2* (SpeedySebas, 00:15.178), 
 
 > Dans Chrome, il faut peut-être activer le « mode développeur » dans `chrome://extensions` pour que Tampermonkey puisse lancer les scripts.
 
-## Le plus simple : le bot 🤖
+## Le panneau
 
-Le bot améliore une run tout seul, sans que tu aies à jouer frame par frame.
+Le panneau a trois onglets. Le bandeau sous le titre dit toujours ce qui se passe (prêt à rejouer, lecture en cours, pause) avec un bouton pour l'arrêter.
+
+### 🤖 Bot : améliorer une run tout seul
 
 1. Ouvre une piste.
-2. Donne-lui une run de départ : termine une course toi-même, ou ouvre le classement de la piste, clique sur un joueur puis **Watch**. La run apparaît dans **Runs capturées**.
-3. Reviens sur la piste et clique sur **🤖** à côté de la run.
-4. Laisse tourner. Le bot simule des milliers de petites variantes en arrière-plan (appuyer quelques ms plus tôt ou plus tard, ajouter ou retirer un petit coup de volant) et garde chaque version plus rapide. Le panneau affiche le temps de départ, le meilleur temps et le nombre d'essais.
-5. Clique **■ Stop**, puis **▶ Jouer le TAS** et appuie sur une touche pour voir la meilleure run.
+2. Il faut une run de départ : ouvre le classement de la piste, clique sur un joueur puis **Watch**, ou termine une course toi-même. Elle apparaît dans l'onglet Bot.
+3. Reviens sur la piste, choisis la run et clique **🤖 Lancer le bot**.
+4. Laisse tourner. Le bot simule en arrière-plan des milliers de petites variantes (appuyer quelques ms plus tôt ou plus tard, ajouter ou retirer un petit coup de volant) et garde chaque version plus rapide. Le gros chiffre est le meilleur temps trouvé.
+5. **■ Arrêter**, puis **▶ Regarder la run** et appuie sur ↑ : la voiture fait la run toute seule.
 
-Il faut rester sur la page pendant que le bot tourne. Plus tu le laisses tourner, plus il trouve : quelques millisecondes à la minute au début, puis de moins en moins.
+Reste sur l'onglet du jeu pendant que le bot tourne. Les gains sont rapides au début, puis ralentissent.
 
-## Utilisation
+### 📼 Mes runs
 
-### Copier les inputs d'un replay
+Toutes les runs que tu regardes (replays du classement) ou que tu termines sont enregistrées ici automatiquement. Pour chacune :
 
-1. Dans le classement d'une piste, clique sur un joueur puis sur **Watch**.
-2. Le replay apparaît dans **Runs capturées** (type `replay`, avec son temps).
-3. **Éditer** met les inputs dans l'éditeur. **Code** copie le replay sous forme de code compact, à partager ou à coller plus tard dans **Importer**.
+- **▶ Regarder** : la voiture refait la run toute seule ;
+- **🤖 Améliorer** : lance le bot sur cette run ;
+- **📋** : copie le code de la run, pour la partager ;
+- **✎** : ouvre ses inputs dans l'éditeur (onglet Avancé) ;
+- **🗑** : supprime.
 
-Tes propres courses sont capturées aussi : `run` pour une course terminée, `essai` pour une course abandonnée (restart).
+Pour récupérer une run partagée par quelqu'un, colle son code en haut et clique **Importer**.
 
-### Format de l'éditeur
+### ⚙ Avancé : TAS à la main
+
+Pour ceux qui veulent construire un TAS eux-mêmes : ralenti, pause, image par image, éditeur d'inputs, sauvegardes et options.
+
+#### Format de l'éditeur
 
 Une ligne par changement : la frame, puis les touches tenues à partir de cette frame.
 
@@ -58,15 +66,12 @@ Une ligne par changement : la frame, puis les touches tenues à partir de cette 
 
 **Vérifier** remet le texte en forme et signale les erreurs. **Décaler** déplace tous les inputs à partir d'une frame (par exemple `1500` et `-3` pour tout avancer de 3 ms).
 
-### Rejouer un TAS
+#### Rejouer
 
-- **▶ Jouer le TAS** : arme la lecture. Appuie sur une touche pour démarrer (ou fais restart si tu avais déjà roulé). Les inputs sont rejoués à la frame exacte, le clavier est ignoré pendant la lecture. À la fin des inputs, tu reprends la main. Le TAS reste armé à chaque restart, jusqu'à **■ Désarmer**.
-- **▶ Jouer jusqu'à [frame]** : rejoue jusqu'à cette frame, met le jeu en pause et te rend la main. C'est la méthode pour améliorer un TAS morceau par morceau :
-  1. rejoue jusqu'à la frame où tu veux changer quelque chose ;
-  2. **tiens les touches voulues** (à la reprise, c'est l'état de ton clavier qui compte), puis avance avec F9 ou reprends avec F8 ;
-  3. ta course complète (TAS + ce que tu as joué) apparaît dans **Runs capturées** : **Éditer**, corrige, recommence.
+- **▶ Jouer** : rejoue le contenu de l'éditeur. Appuie sur ↑ pour démarrer (ou fais restart si tu avais déjà roulé). Le clavier est ignoré pendant la lecture. Le TAS est rejoué à chaque restart, jusqu'à **Annuler** dans le bandeau.
+- **Rejouer puis reprendre la main** : rejoue jusqu'à une frame, met en pause et te rend la main. Tiens les touches voulues (à la reprise, c'est l'état de ton clavier qui compte), puis F9 ou F8. Ta course complète apparaît dans Mes runs.
 
-### Contrôle du temps
+#### Contrôle du temps
 
 | Touche | Action |
 |---|---|
@@ -77,9 +82,7 @@ Une ligne par changement : la frame, puis les touches tenues à partir de cette 
 
 En pause, une touche pressée s'applique exactement à la frame affichée dans le panneau.
 
-### Sauvegardes
-
-Le contenu de l'éditeur et les captures sont gardés dans le navigateur. **Sauvegardes** permet de nommer et recharger plusieurs TAS.
+Le contenu de l'éditeur et les runs sont gardés dans le navigateur. **Sauvegardes de l'éditeur** permet de nommer et recharger plusieurs TAS.
 
 ## Classement
 
