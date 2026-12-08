@@ -113,6 +113,13 @@
     function attach(carId) {
       S.drive = { carId, ev: S.armed.ev, stopAt: S.armed.stopAt, idx: 0, acc: 0, sentInitial: false };
       setClock(true, S.userSpeed); // l'horloge n'avance plus que quand on le décide
+      const car = S.cars.get(carId);
+      if (car && !car.started) { // on démarre la voiture nous-mêmes : plus besoin d'appuyer sur une touche
+        for (const e of S.armed.ev) { if (e.f !== 0) break; control(carId, e.s); }
+        self.dispatchEvent(new MessageEvent('message', {
+          data: { messageType: 5, carId, targetSimulationTimeFrames: null, __tasSynthetic: true },
+        }));
+      }
       status({ event: 'attached' });
     }
     function endDrive(reason) {
@@ -578,6 +585,9 @@
                   m = Object.assign({}, m, { carRecording: TAS.armedCode });
                   car.injected = true;
                   car.tainted = true;
+                  car.startSent = true;
+                  const id = m.carId;
+                  setTimeout(() => sim.post({ messageType: 5, carId: id, targetSimulationTimeFrames: null }), 0);
                 }
                 sim.cars.set(m.carId, car);
                 sim.playerCar = m.carId;
@@ -610,7 +620,11 @@
             }
             case 4: { // DeleteCar
               const car = sim.cars.get(m.carId);
-              if (car) { sim.cars.delete(m.carId); finalizePlayerCar(car); }
+              if (car) {
+                sim.cars.delete(m.carId);
+                if (sim.playerCar === m.carId) sim.playerCar = null;
+                finalizePlayerCar(car);
+              }
               sim.pendingReplay.delete(m.carId);
               sim.replayCars.delete(m.carId);
               break;
@@ -996,9 +1010,28 @@
   // ---------------------------------------------------------------------------
   // Actions de haut niveau
   // ---------------------------------------------------------------------------
+  function playerCar() {
+    const sim = TAS.rt;
+    return sim && sim.playerCar != null ? sim.cars.get(sim.playerCar) : null;
+  }
+  /** appuie sur la touche « recommencer » du jeu (T) */
+  function pressRestart() {
+    const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : (document.querySelector('#screen') || document.body);
+    for (const type of ['keydown', 'keyup']) {
+      target.dispatchEvent(new KeyboardEvent(type, { code: 'KeyT', key: 't', keyCode: 84, which: 84, bubbles: true, cancelable: true }));
+    }
+  }
   async function playCode(code) {
     if (!(await loadCode(code, true))) return;
     await arm(null);
+    const car = playerCar();
+    if (!car) {
+      toast('Lance la piste dans le jeu (bouton Play) : la run partira toute seule.');
+      return;
+    }
+    // Déjà en train de rouler : on recommence la course pour que la run parte du début.
+    // (En mode secours, il faut aussi une nouvelle voiture pour y mettre la run.)
+    if (car.frames > 0 || !TAS.rt.timeCtl) pressRestart();
   }
 
   // ---------------------------------------------------------------------------
@@ -1185,9 +1218,9 @@
       ui.bannerBtn.onclick = disarm;
     } else if (TAS.armed) {
       b.classList.add('show', 'ready');
-      ui.bannerTxt.textContent = TAS.armedCode
-        ? 'Prêt ! Roule un peu, fais restart (T), puis appuie sur ↑.'
-        : 'Prêt ! Appuie sur ↑ pour lancer la run (fais restart avec T si tu as déjà roulé).';
+      ui.bannerTxt.textContent = playerCar()
+        ? 'La run démarre… Si rien ne bouge, appuie sur T (recommencer).'
+        : 'Prêt ! Lance la piste dans le jeu (bouton Play) : la run partira toute seule.';
       ui.bannerBtn.textContent = 'Annuler';
       ui.bannerBtn.onclick = disarm;
     } else if (TAS.paused) {
@@ -1508,6 +1541,8 @@
           el('input', { type: 'checkbox', checked: TAS.noTimeCtl, on: { change: (e) => { TAS.noTimeCtl = e.target.checked; saveStore(); toast('Recharge la page pour appliquer.'); } } }),
           el('span', {}, 'Mode secours', el('div', { class: 'muted' }, 'À cocher seulement si le jeu ne se charge plus. Désactive pause et ralenti.')))));
 
+    optSec.querySelector('.in').append(
+      el('button', { class: 'ghost', style: 'width:100%', on: { click: () => copy(diagnostic(), 'Diagnostic') } }, '📋 Copier le diagnostic (en cas de problème)'));
     ui.panes.adv.append(timeSec, ui.edDetails, saveSec, optSec);
 
     const panel = el('div', { class: 'p' + (TAS.panelHidden ? ' min' : '') },
@@ -1547,6 +1582,20 @@
     renderAll();
     renderSlots();
     setInterval(() => { if (BOT.running) { renderBot(); renderStatus(); } }, 1000);
+  }
+
+  function diagnostic() {
+    const car = playerCar();
+    return JSON.stringify({
+      script: (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?',
+      page: location.host + location.pathname,
+      simulation: !!TAS.simUrl, course: !!TAS.rt, controleTemps: TAS.rt ? TAS.rt.timeCtl : null,
+      voiture: car ? { frames: car.frames, injectee: !!car.injected } : null,
+      arme: !!TAS.armed, lecture: !!TAS.driving, demarree: !!TAS.carStarted, pause: TAS.paused, vitesse: TAS.speed,
+      runs: TAS.captures.length, pistes: tracks.size, piste: TAS.lastTrackKey ? trackLabel(TAS.lastTrackKey) : null,
+      bot: { tourne: BOT.running, essais: BOT.tries, depart: BOT.start, meilleur: BOT.best },
+      navigateur: navigator.userAgent,
+    });
   }
 
   function togglePanel() {

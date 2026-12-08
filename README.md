@@ -28,7 +28,7 @@ Le panneau a trois onglets. Le bandeau sous le titre dit toujours ce qui se pass
 2. Il faut une run de départ : ouvre le classement de la piste, clique sur un joueur puis **Watch**, ou termine une course toi-même. Elle apparaît dans l'onglet Bot.
 3. Reviens sur la piste, choisis la run et clique **🤖 Lancer le bot**.
 4. Laisse tourner. Le bot simule en arrière-plan des milliers de petites variantes (appuyer quelques ms plus tôt ou plus tard, ajouter ou retirer un petit coup de volant) et garde chaque version plus rapide. Le gros chiffre est le meilleur temps trouvé.
-5. **■ Arrêter**, puis **▶ Regarder la run** et appuie sur ↑ : la voiture fait la run toute seule.
+5. **■ Arrêter**, puis **▶ Regarder la run** : la course recommence et la voiture fait la run toute seule.
 
 Reste sur l'onglet du jeu pendant que le bot tourne. Les gains sont rapides au début, puis ralentissent.
 
@@ -36,7 +36,7 @@ Reste sur l'onglet du jeu pendant que le bot tourne. Les gains sont rapides au d
 
 Toutes les runs que tu regardes (replays du classement) ou que tu termines sont enregistrées ici automatiquement. Pour chacune :
 
-- **▶ Regarder** : la voiture refait la run toute seule ;
+- **▶ Regarder** : la course recommence et la voiture refait la run toute seule (il faut être sur la piste de la run) ;
 - **🤖 Améliorer** : lance le bot sur cette run ;
 - **📋** : copie le code de la run, pour la partager ;
 - **✎** : ouvre ses inputs dans l'éditeur (onglet Avancé) ;
@@ -68,7 +68,7 @@ Une ligne par changement : la frame, puis les touches tenues à partir de cette 
 
 #### Rejouer
 
-- **▶ Jouer** : rejoue le contenu de l'éditeur. Appuie sur ↑ pour démarrer (ou fais restart si tu avais déjà roulé). Le clavier est ignoré pendant la lecture. Le TAS est rejoué à chaque restart, jusqu'à **Annuler** dans le bandeau.
+- **▶ Jouer** : rejoue le contenu de l'éditeur. La voiture part toute seule (fais restart avec T si tu avais déjà roulé). Le clavier est ignoré pendant la lecture. Le TAS est rejoué à chaque restart, jusqu'à **Annuler** dans le bandeau.
 - **Rejouer puis reprendre la main** : rejoue jusqu'à une frame, met en pause et te rend la main. Tiens les touches voulues (à la reprise, c'est l'état de ton clavier qui compte), puis F9 ou F8. Ta course complète apparaît dans Mes runs.
 
 #### Contrôle du temps
